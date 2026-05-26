@@ -1,26 +1,84 @@
 services:
-  backend:
-    build: ../backend
-    ports:
-      - "8000:8000"
-
-  frontend:
-    build: ../frontend
-    ports:
-      - "3000:3000"
-    depends_on:
-      - backend
-
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
+    env_file:
+      - .env
     environment:
-      POSTGRES_DB: autoservice
-      POSTGRES_USER: autoservice
-      POSTGRES_PASSWORD: autoservice
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_BIND_PORT:-15432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ../backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_NAME: ${APP_NAME}
+      APP_VERSION: ${APP_VERSION}
+      APP_ENV: ${APP_ENV}
+      DEBUG: ${DEBUG}
+      API_PREFIX: ${API_PREFIX}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_HOST: ${POSTGRES_HOST}
+      POSTGRES_PORT: ${POSTGRES_PORT}
+      DATABASE_URL: ${DATABASE_URL}
+      MASTER_TELEGRAM_BOT_SECRET: ${MASTER_TELEGRAM_BOT_SECRET}
+      MASTER_TELEGRAM_AUTH_MINUTES: ${MASTER_TELEGRAM_AUTH_MINUTES:-60}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${BACKEND_BIND_PORT:-18000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    build:
+      context: ../frontend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://2.26.86.28:18000}
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      - "${FRONTEND_BIND_PORT:-13000}:3000"
+
+  bot-service:
+    build:
+      context: ../bot-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BACKEND_BASE_URL: ${BACKEND_BASE_URL:-http://backend:8000}
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      BOT_MODE: ${BOT_MODE:-scaffold}
+      TELEGRAM_WORK_CHAT_ID: ${TELEGRAM_WORK_CHAT_ID:-1003906573788}
+      MASTER_TELEGRAM_BOT_SECRET: ${MASTER_TELEGRAM_BOT_SECRET}
+    depends_on:
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:

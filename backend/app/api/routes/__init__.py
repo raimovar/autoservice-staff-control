@@ -1,0 +1,9 @@
+from .activity import router as activity_router
+from .auth import router as auth_router
+from .customers import router as customers_router
+from .health import router as health_router
+from .masters import router as masters_router
+from .master_telegram import router as master_telegram_router
+from .reports import router as reports_router
+from .tasks import router as tasks_router
+from .vehicles import router as vehicles_router

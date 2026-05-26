@@ -13,7 +13,18 @@ frontend/dist/
 
 # Environment
 .env
+docker/.env
 *.log
+
+# Local test/runtime artifacts
+*.db
+backend/*.db
+test_*.db
+stage*.db
+tmp_*.db
+
+# Hermes
+.hermes/
 
 # IDE
 .vscode/
