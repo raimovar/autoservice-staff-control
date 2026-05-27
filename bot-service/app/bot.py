@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import logging
 from typing import Any
 
 import httpx
+from openai import AsyncOpenAI
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import (
@@ -24,6 +26,75 @@ logger = logging.getLogger(__name__)
 
 TOKEN_CACHE_KEY = 'master_access_token'
 SELECTED_TASK_KEY = 'selected_task_id'
+
+
+async def transcribe_voice_bytes(voice_bytes: bytes, *, filename: str = 'voice.ogg') -> str:
+    settings = get_bot_service_settings()
+    if not settings.openai_api_key:
+        raise RuntimeError('OPENAI_API_KEY is not configured')
+
+    audio_file = io.BytesIO(voice_bytes)
+    audio_file.name = filename
+
+    client = AsyncOpenAI(api_key=settings.openai_api_key)
+    try:
+        response = await client.audio.transcriptions.create(
+            model=settings.openai_transcription_model,
+            file=audio_file,
+        )
+    finally:
+        await client.close()
+    text = getattr(response, 'text', '') or ''
+    return text.strip()
+
+
+async def ingest_master_update(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+) -> dict[str, Any] | None:
+    settings = get_bot_service_settings()
+    user = update.effective_user
+    if user is None:
+        await send_feedback(update, 'Не удалось определить Telegram пользователя.')
+        return None
+
+    backend = context.application.bot_data.setdefault('backend_client', BackendClient(settings.backend_base_url))
+    try:
+        return await backend.ingest_message(str(user.id), settings.master_telegram_bot_secret, text)
+    except httpx.HTTPStatusError as error:
+        logger.warning('Backend ingest HTTP error: %s', error)
+        status_code = error.response.status_code
+        if status_code in {401, 403}:
+            reply = 'Нет доступа к данным мастера. Проверьте привязку Telegram в системе.'
+        elif status_code == 404:
+            reply = 'Данные не найдены. Возможно, мастер ещё не привязан.'
+        else:
+            reply = 'Backend временно недоступен. Повторите ещё раз.'
+        await send_feedback(update, reply)
+        return None
+    except httpx.HTTPError as error:
+        logger.warning('Backend ingest transport error: %s', error)
+        await send_feedback(update, 'Не удалось связаться с backend. Повторите ещё раз.')
+        return None
+    except Exception as error:  # pragma: no cover
+        logger.exception('Unexpected bot ingest error: %s', error)
+        await send_feedback(update, 'Произошла внутренняя ошибка. Попробуйте ещё раз.')
+        return None
+
+
+def format_ingest_reply(payload: dict[str, Any], *, default_message: str, transcript: str | None = None) -> str:
+    task = payload.get('task', {})
+    reply_lines = [payload.get('message', default_message)]
+    if transcript:
+        reply_lines.append(f'Текст: {transcript}')
+    if task.get('title'):
+        reply_lines.append(f"Задача: {task['title']}")
+    if task.get('vehicle_plate'):
+        reply_lines.append(f"Авто: {task['vehicle_plate']}")
+    if task.get('client_phone'):
+        reply_lines.append(f"Телефон: {task['client_phone']}")
+    return '\n'.join(reply_lines)
 
 
 async def ensure_work_chat(update: Update) -> bool:
@@ -322,55 +393,74 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await message.reply_text(format_task_status_card(payload, header='Итог сохранён.'))
         return
 
-    settings = get_bot_service_settings()
-    user = update.effective_user
-    if user is None:
-        await message.reply_text('Не удалось определить Telegram пользователя.')
+    payload = await ingest_master_update(update, context, normalized_text)
+    if payload is None:
         return
 
-    backend = context.application.bot_data.setdefault('backend_client', BackendClient(settings.backend_base_url))
-    try:
-        payload = await backend.ingest_message(str(user.id), settings.master_telegram_bot_secret, normalized_text)
-    except httpx.HTTPStatusError as error:
-        logger.warning('Backend ingest HTTP error: %s', error)
-        status_code = error.response.status_code
-        if status_code in {401, 403}:
-            reply = 'Нет доступа к данным мастера. Проверьте привязку Telegram в системе.'
-        elif status_code == 404:
-            reply = 'Данные не найдены. Возможно, мастер ещё не привязан.'
-        else:
-            reply = 'Backend временно недоступен. Повторите ещё раз.'
-        await message.reply_text(reply)
-        return
-    except httpx.HTTPError as error:
-        logger.warning('Backend ingest transport error: %s', error)
-        await message.reply_text('Не удалось связаться с backend. Повторите ещё раз.')
-        return
-    except Exception as error:  # pragma: no cover
-        logger.exception('Unexpected bot ingest error: %s', error)
-        await message.reply_text('Произошла внутренняя ошибка. Попробуйте ещё раз.')
-        return
-
-    task = payload.get('task', {})
-    reply_lines = [payload.get('message', 'Работа зафиксирована.')]
-    if task.get('title'):
-        reply_lines.append(f"Задача: {task['title']}")
-    if task.get('vehicle_plate'):
-        reply_lines.append(f"Авто: {task['vehicle_plate']}")
-    if task.get('client_phone'):
-        reply_lines.append(f"Телефон: {task['client_phone']}")
-    await message.reply_text('\n'.join(reply_lines))
+    await message.reply_text(format_ingest_reply(payload, default_message='Работа зафиксирована.'))
 
 
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.message is None:
+    message = update.message
+    if message is None:
         return
     if not await ensure_work_chat(update):
         await reply_wrong_chat(update)
         return
-    await update.message.reply_text(
-        'Voice scaffold готов. После подключения profile autoservice_telegram_master_bot сюда будет добавлено распознавание и разбор голосовых рабочих апдейтов.'
-    )
+
+    settings = get_bot_service_settings()
+    if not settings.openai_api_key:
+        await message.reply_text('Распознавание голоса не настроено: отсутствует OPENAI_API_KEY.')
+        return
+
+    raw_caption = getattr(message, 'caption', '') or ''
+    normalized_caption = strip_direct_mention(raw_caption, getattr(context.bot, 'username', None))
+    if normalized_caption is None:
+        logger.info('Ignoring unmentioned Telegram voice in work chat: chat_id=%s', getattr(update.effective_chat, 'id', None))
+        return
+
+    voice = message.voice
+    if voice is None:
+        await message.reply_text('Не удалось обработать голосовое сообщение. Попробуйте ещё раз.')
+        return
+
+    voice_duration = int(getattr(voice, 'duration', 0) or 0)
+    if voice_duration > settings.voice_max_duration_seconds:
+        await message.reply_text(
+            f'Голосовое слишком длинное. Отправьте запись короче {settings.voice_max_duration_seconds} секунд или напишите текстом.'
+        )
+        return
+
+    voice_file_size = int(getattr(voice, 'file_size', 0) or 0)
+    if voice_file_size > settings.voice_max_file_size_bytes:
+        await message.reply_text('Голосовое слишком большое. Отправьте более короткую запись или напишите текстом.')
+        return
+
+    await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.RECORD_VOICE)
+    try:
+        telegram_file = await context.bot.get_file(voice.file_id)
+        buffer = io.BytesIO()
+        await telegram_file.download_to_memory(buffer)
+        voice_bytes = buffer.getvalue()
+        if len(voice_bytes) > settings.voice_max_file_size_bytes:
+            await message.reply_text('Голосовое слишком большое. Отправьте более короткую запись или напишите текстом.')
+            return
+        transcript = (await transcribe_voice_bytes(voice_bytes, filename=f'{voice.file_id}.ogg')).strip()
+    except Exception as error:  # pragma: no cover
+        logger.exception('Voice transcription error: %s', error)
+        await message.reply_text('Не удалось распознать голосовое сообщение. Попробуйте ещё раз позже или отправьте текстом.')
+        return
+
+    if not transcript:
+        await message.reply_text('Не удалось распознать голосовое сообщение. Попробуйте говорить чётче или отправьте текстом.')
+        return
+
+    await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
+    payload = await ingest_master_update(update, context, transcript)
+    if payload is None:
+        return
+
+    await message.reply_text(format_ingest_reply(payload, default_message='Голосовой апдейт зафиксирован.', transcript=transcript))
 
 
 async def on_shutdown(application: Application) -> None:
